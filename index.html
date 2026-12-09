@@ -61,6 +61,37 @@ const diasMora = fv => {
   const d = Math.floor((new Date()-new Date(fv+"T00:00:00"))/86400000);
   return d>0?d:0;
 };
+// Aplica un pago en efectivo en cascada (FIFO) sobre las cuotas pendientes del plan.
+// Dentro de cada cuota: interés primero, luego capital. Soporta parcial, adelanto y atraso.
+// cuotas: [{id,num_cuota,monto_cuota,capital,interes,abonado}] solo NO pagadas, ordenadas por num_cuota.
+const aplicarCascada = (cuotas, montoCash) => {
+  let rest = Math.round((+montoCash||0)*100)/100;
+  const lineas=[]; let capitalTotal=0, interesTotal=0;
+  for(const c of (cuotas||[])){
+    if(rest<=0.004) break;
+    const cuota=+c.monto_cuota||0, intr=+c.interes||0, abo=+c.abonado||0;
+    const pendiente=Math.round((cuota-abo)*100)/100;
+    if(pendiente<=0.004) continue;
+    const pay=Math.min(rest, pendiente);
+    const intAntes=Math.min(abo, intr);
+    const intDesp=Math.min(abo+pay, intr);
+    const intChunk=Math.round((intDesp-intAntes)*100)/100;
+    const capChunk=Math.round((pay-intChunk)*100)/100;
+    const aboNew=Math.round((abo+pay)*100)/100;
+    lineas.push({id:c.id,num_cuota:c.num_cuota,pay:Math.round(pay*100)/100,capChunk,intChunk,abonado:aboNew,pagado:aboNew>=cuota-0.004});
+    capitalTotal=Math.round((capitalTotal+capChunk)*100)/100;
+    interesTotal=Math.round((interesTotal+intChunk)*100)/100;
+    rest=Math.round((rest-pay)*100)/100;
+  }
+  return {lineas, capitalTotal, interesTotal, sobrante:Math.max(0,rest)};
+};
+// Siguiente número de asiento ASI-NNN a partir del máximo existente (evita choques por conteo).
+const numAsiento = async (db) => {
+  const {data}=await db.from("asientos").select("numero").like("numero","ASI-%").order("numero",{ascending:false}).limit(1);
+  let n=2;
+  if(data&&data[0]&&data[0].numero){ const m=String(data[0].numero).match(/ASI-(\d+)/); if(m) n=parseInt(m[1])+1; }
+  return "ASI-"+String(n).padStart(3,"0");
+};
 const calcCuota = (cap,meses) => {
   const i = TASA_ANUAL/12;
   return cap*(i*Math.pow(1+i,meses))/(Math.pow(1+i,meses)-1);
@@ -812,10 +843,25 @@ function Transacciones({db,sesion}){
     }
     setProcesando(true);
     try{
+      // PAGO DE CUOTA: aplicar en cascada sobre el plan (parcial/adelanto/atraso)
+      let pcCap=0, pcInt=0, pcPlanUpd=[];
+      if(tipo==="pago_cuota"){
+        const {data:pend}=await db.from("plan_pagos").select("*").eq("socio_id",form.socioId).neq("estado","pagado").order("num_cuota");
+        if(pend&&pend.length){
+          const al=aplicarCascada(pend,montoVal);
+          pcCap=al.capitalTotal; pcInt=al.interesTotal;
+          if(al.sobrante>0.004) pcCap=parseFloat((pcCap+al.sobrante).toFixed(2));
+          pcPlanUpd=al.lineas.map(l=>({id:l.id,abonado:l.abonado,estado:l.pagado?"pagado":"pendiente"}));
+        } else {
+          pcInt=Math.min(socioSel?.cuota_mensual?parseFloat((socioSel.cuota_mensual*0.1).toFixed(2)):0,montoVal);
+          pcCap=parseFloat((montoVal-pcInt).toFixed(2));
+        }
+      }
       const {error:e}=await db.from("transacciones").insert([{
         socio_id:form.socioId,
         tipo,
         monto:tipo==="desembolso"?montoNeto:montoVal,
+        capital:tipo==="pago_cuota"?pcCap:null,
         fecha:form.fecha,
         cuenta_id:form.cuentaId||null,
         descripcion:`${tipoActual.label} — ${socioSel.nombre} · ${socioSel.cedula}${form.nota?" | "+form.nota:""}`,
@@ -845,8 +891,23 @@ function Transacciones({db,sesion}){
           fecha:form.fecha,
           descripcion:`${tipoActual.label} — ${socioSel.nombre} · ${socioSel.cedula}`,
           monto:["retiro","desembolso","inversion"].includes(tipo)?-montoVal:montoVal,
-          conciliado:false,
+          conciliado:tipo==="pago_cuota",
         }]);
+      }
+      // PAGO DE CUOTA: generar asiento (1404 capital + 5104 interés) y actualizar el plan
+      if(tipo==="pago_cuota"){
+        const cb=cuentas.find(c=>String(c.id)===String(form.cuentaId));
+        const cuentaBanco = !form.cuentaId ? "1101" : (cb?.nombre?.includes("Gemma")?(cb.nombre.includes("Flex")?"1103.01":"1103.02"):(cb?.nombre?.includes("Flex")?"1103.04":"1103.03"));
+        const nomBanco = !form.cuentaId ? "Caja" : (cb?.nombre||"Bancos");
+        const num=await numAsiento(db);
+        const {data:asi}=await db.from("asientos").insert({numero:num,fecha:form.fecha,concepto:`Pago cuota — ${socioSel.nombre}`,tipo:"AUTOMATICO",origen:"TRANSACCION",referencia:`PAGO-${form.socioId}-${Date.now()}`,creado_por:sesion.nombre}).select().single();
+        if(asi){
+          const parts=[{cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:montoVal,haber:0},
+            {cuenta:"1404",nombre_cuenta:"Cartera de créditos por vencer",debe:0,haber:pcCap,descripcion:"Capital"}];
+          if(pcInt>0) parts.push({cuenta:"5104",nombre_cuenta:"Intereses de cartera de créditos",debe:0,haber:pcInt,descripcion:"Interés"});
+          await db.from("asiento_detalle").insert(parts.map(p=>({...p,asiento_id:asi.id})));
+        }
+        for(const pu of pcPlanUpd){ await db.from("plan_pagos").update({abonado:pu.abonado,estado:pu.estado}).eq("id",pu.id); }
       }
       const {data:socioUpd}=await db.from("socios").select("*").eq("id",form.socioId).single();
       const hoyStr=new Date().toLocaleDateString("es-EC",{day:"2-digit",month:"long",year:"numeric"});
@@ -1171,6 +1232,8 @@ function Conciliacion({db}){
   const [reparto,setReparto]=useState([]);
   const [procReparto,setProcReparto]=useState(false);
   const [cbteFile,setCbteFile]=useState(null);
+  const [transfOrigen,setTransfOrigen]=useState("");
+  const codBanco=(c)=>c?.nombre?.includes("Gemma")?(c.nombre.includes("Flex")?"1103.01":"1103.02"):(c?.nombre?.includes("Flex")?"1103.04":"1103.03");
 
   const CUENTAS_MAP={
     "1103.01":"Pichincha Flexible — Gemma Yánez",
@@ -1289,12 +1352,17 @@ function Conciliacion({db}){
     setSocioConciliar("");
     setReparto([{socio_id:"",concepto:"ahorro",monto:(Math.abs(parseFloat(mov.monto))||0).toFixed(2)}]);
     setCbteFile(null);
+    setTransfOrigen("");
   };
 
   const confirmarConciliacion=async()=>{
     if(!modalConciliar) return;
     await db.from("movimientos_banco").update({conciliado:true}).eq("id",modalConciliar.id);
-    await generarAsientoContable(modalConciliar,tipoConciliar,socioConciliar);
+    // La transferencia interna se contabiliza UNA sola vez, en la cuenta destino (conciliarInterna).
+    // El lado saliente solo se marca conciliado, sin segundo asiento.
+    if(tipoConciliar!=="transferencia_interna"){
+      await generarAsientoContable(modalConciliar,tipoConciliar,socioConciliar);
+    }
     setMovimientos(prev=>prev.map(m=>m.id===modalConciliar.id?{...m,conciliado:true}:m));
     setModalConciliar(null);
   };
@@ -1330,7 +1398,7 @@ function Conciliacion({db}){
       const yymmdd=fecha.replace(/-/g,"").slice(2);
       const partidas=[{cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:total,haber:0}];
       const txs=[];           // transacciones a insertar (el trigger ajusta saldos)
-      const cuotasPagar=[];   // {id} de plan_pagos a marcar 'pagado'
+      const planUpd=[];       // {id,abonado,estado} de plan_pagos a actualizar
       // Para cada línea "cuota", traer la próxima cuota pendiente del plan_pagos (split francés real)
       for(let i=0;i<lineas.length;i++){
         const l=lineas[i];
@@ -1343,34 +1411,27 @@ function Conciliacion({db}){
           // tipo 'deposito' → trigger: saldo_ahorro += monto
           txs.push({socio_id:l.socio_id,tipo:"deposito",monto:l.montoN,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Depósito ahorro — ${nom} · ${ced}`,voucher:null,usuario:"Conciliación"});
         } else {
-          // CUOTA: capital/interés EXACTOS del plan_pagos (distribución francesa de los reportes)
-          const {data:pend}=await db.from("plan_pagos").select("*").eq("socio_id",parseInt(l.socio_id)).neq("estado","pagado").order("num_cuota").limit(1);
-          const cuota=pend&&pend[0];
-          let capA,intA;
-          if(cuota && Math.abs((parseFloat(cuota.monto_cuota)||0)-l.montoN)<=0.50){
-            // El pago corresponde a esta cuota → usar su capital/interés exactos
-            capA=parseFloat((+cuota.capital||0).toFixed(2));
-            intA=parseFloat((l.montoN-capA).toFixed(2));
-            cuotasPagar.push(cuota.id);
-          } else if(cuota && (parseFloat(cuota.monto_cuota)||0)>0){
-            // Pago parcial/distinto → prorratear con la proporción capital/cuota de esa cuota
-            const ratioCap=(+cuota.capital||0)/(parseFloat(cuota.monto_cuota)||1);
-            capA=parseFloat((l.montoN*ratioCap).toFixed(2));
-            intA=parseFloat((l.montoN-capA).toFixed(2));
-          } else {
-            // Sin plan de pagos → aproximación 10% flat (se avisa)
+          // CUOTA: aplicar en cascada sobre el plan (parcial/adelanto/atraso), interés primero
+          const {data:pend}=await db.from("plan_pagos").select("*").eq("socio_id",parseInt(l.socio_id)).neq("estado","pagado").order("num_cuota");
+          const alloc=aplicarCascada(pend||[], l.montoN);
+          let capA=alloc.capitalTotal, intA=alloc.interesTotal;
+          if(!(pend&&pend.length)){
+            // Sin plan de pagos → aproximación 10% flat
             intA=Math.min(socio?.cuota_mensual?parseFloat((socio.cuota_mensual*0.1).toFixed(2)):0,l.montoN);
             capA=parseFloat((l.montoN-intA).toFixed(2));
+          } else if(alloc.sobrante>0.004){
+            // Pagó más que el saldo del plan → el excedente se aplica a capital
+            capA=parseFloat((capA+alloc.sobrante).toFixed(2));
           }
           partidas.push({cuenta:"1404",nombre_cuenta:"Cartera de créditos por vencer",debe:0,haber:capA,descripcion:`${cbte} ${nom} Capital`});
           if(intA>0) partidas.push({cuenta:"5104",nombre_cuenta:"Intereses de cartera de créditos",debe:0,haber:intA,descripcion:`${cbte} ${nom} Interés`});
-          // tipo 'pago_cuota' → trigger: saldo_credito -= monto. Enviamos monto = CAPITAL
-          // para que la cartera baje solo por capital (igual que 1404 y los reportes).
-          txs.push({socio_id:l.socio_id,tipo:"pago_cuota",monto:capA,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Pago cuota — ${nom} · ${ced} | Cuota ${fmt(l.montoN)} = cap ${fmt(capA)} + int ${fmt(intA)}`,voucher:null,usuario:"Conciliación"});
+          // tipo 'pago_cuota' → el trigger baja saldo_credito por COALESCE(capital, monto).
+          // monto = efectivo recibido (ledger real); capital = capital aplicado.
+          txs.push({socio_id:l.socio_id,tipo:"pago_cuota",monto:l.montoN,capital:capA,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Pago cuota — ${nom} · ${ced} | efvo ${fmt(l.montoN)} = cap ${fmt(capA)} + int ${fmt(intA)}`,voucher:null,usuario:"Conciliación"});
+          (alloc.lineas||[]).forEach(al=>planUpd.push({id:al.id,abonado:al.abonado,estado:al.pagado?"pagado":"pendiente"}));
         }
       }
-      const {count}=await db.from("asientos").select("*",{count:"exact",head:true});
-      const num="ASI-"+(((count||0)+2).toString().padStart(3,"0"));
+      const num=await numAsiento(db);
       const concepto=`Reparto depósito (${lineas.length} línea${lineas.length>1?"s":""}) — ${(mov.descripcion||"").slice(0,40)}`;
       const {data:a,error:ea}=await db.from("asientos").insert({
         numero:num,fecha,concepto,tipo:"AUTOMATICO",origen:"CONCILIACION",
@@ -1381,9 +1442,9 @@ function Conciliacion({db}){
       if(ed) throw ed;
       const {error:et}=await db.from("transacciones").insert(txs);
       if(et) throw et;
-      // Marcar cuotas pagadas en el plan de pagos (reportes)
-      for(const cid of cuotasPagar){
-        await db.from("plan_pagos").update({estado:"pagado"}).eq("id",cid);
+      // Actualizar plan de pagos (abonado + estado) tras postear
+      for(const pu of planUpd){
+        await db.from("plan_pagos").update({abonado:pu.abonado,estado:pu.estado}).eq("id",pu.id);
       }
       await db.from("movimientos_banco").update({conciliado:true}).eq("id",mov.id);
       if(cbteUrl){
@@ -1400,15 +1461,30 @@ function Conciliacion({db}){
     }
   };
 
-  // Marcar un ingreso como transferencia interna entre cuentas propias (no es de un socio)
-  const conciliarInterna=async()=>{
+  // Ingreso que es transferencia interna entre cuentas propias (origen elegido por el usuario).
+  // Postea UN solo asiento Debe destino / Haber origen; la contrapartida saliente se marca
+  // conciliada sin segundo asiento (ver confirmarConciliacion).
+  const conciliarInterna=async(origenId)=>{
     if(!modalConciliar) return;
-    if(!confirm("¿Marcar este movimiento como transferencia interna entre cuentas de CADENA (no es de un socio)?")) return;
+    const orig=cuentas.find(c=>String(c.id)===String(origenId));
+    if(!orig){alert("⚠️ Elige la cuenta de origen (de dónde salió el dinero).");return;}
     setProcReparto(true);
     try{
-      await db.from("movimientos_banco").update({conciliado:true}).eq("id",modalConciliar.id);
-      await generarAsientoContable(modalConciliar,"transferencia_interna");
-      setMovimientos(prev=>prev.map(m=>m.id===modalConciliar.id?{...m,conciliado:true}:m));
+      const mov=modalConciliar;
+      const monto=Math.abs(parseFloat(mov.monto)||0);
+      const destino=codBanco(sel), nomDest=sel?.nombre||"Bancos";
+      const origen=codBanco(orig), nomOri=orig?.nombre||"Cuenta interna";
+      const fecha=mov.fecha?.slice(0,10)||new Date().toISOString().slice(0,10);
+      const num=await numAsiento(db);
+      const {data:a,error:ea}=await db.from("asientos").insert({numero:num,fecha,concepto:`Transferencia interna: ${nomOri} → ${nomDest}`,tipo:"AUTOMATICO",origen:"CONCILIACION",referencia:`MOV-${mov.id}`,creado_por:"Sistema"}).select().single();
+      if(ea) throw ea;
+      const {error:ed}=await db.from("asiento_detalle").insert([
+        {asiento_id:a.id,cuenta:destino,nombre_cuenta:nomDest,debe:monto,haber:0},
+        {asiento_id:a.id,cuenta:origen,nombre_cuenta:nomOri,debe:0,haber:monto},
+      ]);
+      if(ed) throw ed;
+      await db.from("movimientos_banco").update({conciliado:true}).eq("id",mov.id);
+      setMovimientos(prev=>prev.map(m=>m.id===mov.id?{...m,conciliado:true}:m));
       setModalConciliar(null);
     }catch(err){
       alert("❌ Error: "+(err.message||err));
@@ -1784,10 +1860,18 @@ function Conciliacion({db}){
                   {" — "}{modalConciliar.descripcion?.slice(0,60)}
                 </div>
                 <div style={{fontSize:11,color:C.muted,marginBottom:10}}>Divide este depósito entre uno o varios socios y conceptos. La suma debe cuadrar con el monto del banco.</div>
-                <button onClick={conciliarInterna} disabled={procReparto}
-                  style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:8,color:C.muted,padding:"6px 10px",fontSize:11,cursor:"pointer",marginBottom:12}}>
-                  ↔ No es de un socio — es transferencia interna entre cuentas de CADENA
-                </button>
+                <div style={{display:"flex",gap:6,alignItems:"center",marginBottom:12,flexWrap:"wrap"}}>
+                  <span style={{fontSize:11,color:C.muted}}>↔ ¿No es de un socio? Transferencia interna. Origen:</span>
+                  <select value={transfOrigen} onChange={e=>setTransfOrigen(e.target.value)}
+                    style={{background:C.card,border:`1px solid ${C.border}`,borderRadius:8,color:C.white,fontSize:11,padding:"6px 8px"}}>
+                    <option value="">— Cuenta de origen —</option>
+                    {cuentas.filter(c=>c.id!==sel?.id).map(c=>(<option key={c.id} value={c.id}>{c.nombre}</option>))}
+                  </select>
+                  <button onClick={()=>conciliarInterna(transfOrigen)} disabled={procReparto||!transfOrigen}
+                    style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:8,color:transfOrigen?C.gold:C.muted,padding:"6px 10px",fontSize:11,cursor:transfOrigen&&!procReparto?"pointer":"not-allowed"}}>
+                    Conciliar como interna
+                  </button>
+                </div>
                 <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:12}}>
                   {reparto.map((l,i)=>(
                     <div key={i} style={{display:"flex",gap:6,alignItems:"center"}}>
@@ -1853,6 +1937,7 @@ function Conciliacion({db}){
                     </button>
                   ))}
                 </div>
+                {tipoConciliar==="transferencia_interna"&&<div style={{fontSize:11,color:C.muted,marginBottom:12,padding:"8px 10px",background:C.card,borderRadius:8}}>Solo se marca como conciliado. El asiento de la transferencia se registra en la cuenta destino (donde entra el dinero), para no duplicar.</div>}
                 <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
                   <button onClick={()=>setModalConciliar(null)}
                     style={{background:C.card,color:C.muted,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 20px",fontSize:13,cursor:"pointer"}}>Cancelar</button>
