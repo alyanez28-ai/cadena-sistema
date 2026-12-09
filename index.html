@@ -1309,6 +1309,8 @@ function Conciliacion({db}){
     if(lineas.some(l=>l.montoN<=0)){alert("⚠️ Cada línea debe tener un monto mayor a 0.");return;}
     const suma=parseFloat(lineas.reduce((a,l)=>a+l.montoN,0).toFixed(2));
     if(Math.abs(suma-total)>0.005){alert(`⚠️ La suma de las líneas (${fmt(suma)}) no coincide con el movimiento (${fmt(total)}).`);return;}
+    const esCNB=(mov.descripcion||"").toUpperCase().includes("CNB");
+    if((esCNB||lineas.length>1)&&!cbteFile){alert(esCNB?"⚠️ Movimiento CNB: debes adjuntar el comprobante del banco para identificar al depositante.":"⚠️ Reparto en varias líneas: debes adjuntar el comprobante del banco.");return;}
     setProcReparto(true);
     try{
       // Subir comprobante del banco (si se adjuntó) ANTES de postear: si falla, no se registra nada
@@ -1789,7 +1791,7 @@ function Conciliacion({db}){
                   {(()=>{const tot=Math.abs(parseFloat(modalConciliar.monto)||0);const s=parseFloat(reparto.reduce((a,l)=>a+(parseFloat(l.monto)||0),0).toFixed(2));const dif=parseFloat((tot-s).toFixed(2));const ok=Math.abs(dif)<0.005;return(<div style={{marginLeft:"auto",fontSize:12,color:ok?C.green:C.red,fontWeight:700}}>Suma {fmt(s)} / {fmt(tot)} {ok?"✓":`(falta ${fmt(dif)})`}</div>);})()}
                 </div>
                 <div style={{marginBottom:14,padding:"10px 12px",background:C.card,border:`1px dashed ${C.border}`,borderRadius:8}}>
-                  <div style={{color:C.muted,fontSize:11,marginBottom:6}}>📎 Comprobante del banco (opcional — imagen o PDF)</div>
+                  {(()=>{const esCNB=(modalConciliar.descripcion||"").toUpperCase().includes("CNB");const req=esCNB||reparto.length>1;return(<div style={{color:req?C.gold:C.muted,fontSize:11,marginBottom:6}}>📎 Comprobante del banco {req?"(OBLIGATORIO — "+(esCNB?"depósito CNB":"reparto en varias líneas")+")":"(opcional)"} — imagen o PDF</div>);})()}
                   <input type="file" accept="image/*,application/pdf" onChange={e=>setCbteFile(e.target.files&&e.target.files[0]?e.target.files[0]:null)}
                     style={{color:C.white,fontSize:12,width:"100%"}}/>
                   {cbteFile&&<div style={{color:C.green,fontSize:11,marginTop:4}}>✓ {cbteFile.name}</div>}
@@ -1797,10 +1799,12 @@ function Conciliacion({db}){
                 <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
                   <button onClick={()=>setModalConciliar(null)}
                     style={{background:C.card,color:C.muted,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 20px",fontSize:13,cursor:"pointer"}}>Cancelar</button>
-                  <button onClick={confirmarReparto} disabled={procReparto}
-                    style={{background:C.gold,color:"#000",border:"none",borderRadius:8,padding:"9px 20px",fontSize:13,fontWeight:800,cursor:procReparto?"not-allowed":"pointer",opacity:procReparto?0.6:1}}>
+                  {(()=>{const esCNB=(modalConciliar.descripcion||"").toUpperCase().includes("CNB");const falta=(esCNB||reparto.length>1)&&!cbteFile;const dis=procReparto||falta;return(
+                  <button onClick={confirmarReparto} disabled={dis}
+                    title={falta?"Adjunta el comprobante del banco (CNB o reparto en varias líneas)":""}
+                    style={{background:dis?C.card:C.gold,color:dis?C.muted:"#000",border:"none",borderRadius:8,padding:"9px 20px",fontSize:13,fontWeight:800,cursor:dis?"not-allowed":"pointer",opacity:procReparto?0.6:1}}>
                     {procReparto?"Procesando…":"✅ Conciliar y registrar"}
-                  </button>
+                  </button>);})()}
                 </div>
               </div>
             ):(
