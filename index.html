@@ -1215,7 +1215,7 @@ function Conciliacion({db}){
       concepto=`Interés acreditado banco — ${mov.descripcion?.slice(0,50)}`;
       partidas=[
         {cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:monto,haber:0},
-        {cuenta:"5201",nombre_cuenta:"Intereses ganados — bancos",debe:0,haber:monto},
+        {cuenta:"5101",nombre_cuenta:"Intereses de depósitos (bancos)",debe:0,haber:monto},
       ];
     } else if(tipo==="transferencia_interna"){
       // Determinar cuenta destino (la otra cuenta del mismo titular)
@@ -1309,6 +1309,8 @@ function Conciliacion({db}){
     if(lineas.some(l=>l.montoN<=0)){alert("⚠️ Cada línea debe tener un monto mayor a 0.");return;}
     const suma=parseFloat(lineas.reduce((a,l)=>a+l.montoN,0).toFixed(2));
     if(Math.abs(suma-total)>0.005){alert(`⚠️ La suma de las líneas (${fmt(suma)}) no coincide con el movimiento (${fmt(total)}).`);return;}
+    const sinCred=lineas.filter(l=>l.concepto==="cuota").map(l=>socios.find(s=>s.id===parseInt(l.socio_id))).filter(s=>!s||!(s.saldo_credito>0));
+    if(sinCred.length){alert("⚠️ Hay una línea 'Cuota crédito' para un socio sin crédito activo. Revisa el socio o cambia el concepto a Ahorro.");return;}
     const esCNB=(mov.descripcion||"").toUpperCase().includes("CNB");
     if((esCNB||lineas.length>1)&&!cbteFile){alert(esCNB?"⚠️ Movimiento CNB: debes adjuntar el comprobante del banco para identificar al depositante.":"⚠️ Reparto en varias líneas: debes adjuntar el comprobante del banco.");return;}
     setProcReparto(true);
@@ -1391,6 +1393,23 @@ function Conciliacion({db}){
       setMovimientos(prev=>prev.map(m=>m.id===mov.id?{...m,conciliado:true,comprobante_url:cbteUrl||m.comprobante_url}:m));
       setModalConciliar(null);
       alert(`✅ Conciliado. Asiento ${num} + ${txs.length} transacción(es)${cbteUrl?" + comprobante adjunto":""}.`);
+    }catch(err){
+      alert("❌ Error: "+(err.message||err));
+    }finally{
+      setProcReparto(false);
+    }
+  };
+
+  // Marcar un ingreso como transferencia interna entre cuentas propias (no es de un socio)
+  const conciliarInterna=async()=>{
+    if(!modalConciliar) return;
+    if(!confirm("¿Marcar este movimiento como transferencia interna entre cuentas de CADENA (no es de un socio)?")) return;
+    setProcReparto(true);
+    try{
+      await db.from("movimientos_banco").update({conciliado:true}).eq("id",modalConciliar.id);
+      await generarAsientoContable(modalConciliar,"transferencia_interna");
+      setMovimientos(prev=>prev.map(m=>m.id===modalConciliar.id?{...m,conciliado:true}:m));
+      setModalConciliar(null);
     }catch(err){
       alert("❌ Error: "+(err.message||err));
     }finally{
@@ -1765,6 +1784,10 @@ function Conciliacion({db}){
                   {" — "}{modalConciliar.descripcion?.slice(0,60)}
                 </div>
                 <div style={{fontSize:11,color:C.muted,marginBottom:10}}>Divide este depósito entre uno o varios socios y conceptos. La suma debe cuadrar con el monto del banco.</div>
+                <button onClick={conciliarInterna} disabled={procReparto}
+                  style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:8,color:C.muted,padding:"6px 10px",fontSize:11,cursor:"pointer",marginBottom:12}}>
+                  ↔ No es de un socio — es transferencia interna entre cuentas de CADENA
+                </button>
                 <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:12}}>
                   {reparto.map((l,i)=>(
                     <div key={i} style={{display:"flex",gap:6,alignItems:"center"}}>
