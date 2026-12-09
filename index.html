@@ -1170,6 +1170,7 @@ function Conciliacion({db}){
   const [socioConciliar,setSocioConciliar]=useState("");
   const [reparto,setReparto]=useState([]);
   const [procReparto,setProcReparto]=useState(false);
+  const [cbteFile,setCbteFile]=useState(null);
 
   const CUENTAS_MAP={
     "1103.01":"Pichincha Flexible — Gemma Yánez",
@@ -1287,6 +1288,7 @@ function Conciliacion({db}){
     setTipoConciliar(parseFloat(mov.monto)<0?"gasto_suscripcion":"ahorro");
     setSocioConciliar("");
     setReparto([{socio_id:"",concepto:"ahorro",monto:(Math.abs(parseFloat(mov.monto))||0).toFixed(2)}]);
+    setCbteFile(null);
   };
 
   const confirmarConciliacion=async()=>{
@@ -1309,6 +1311,15 @@ function Conciliacion({db}){
     if(Math.abs(suma-total)>0.005){alert(`⚠️ La suma de las líneas (${fmt(suma)}) no coincide con el movimiento (${fmt(total)}).`);return;}
     setProcReparto(true);
     try{
+      // Subir comprobante del banco (si se adjuntó) ANTES de postear: si falla, no se registra nada
+      let cbteUrl=null;
+      if(cbteFile){
+        const ext=(cbteFile.name.split(".").pop()||"bin").toLowerCase();
+        const path=`${(mov.fecha||"").slice(0,7)||"sinfecha"}/MOV-${mov.id}-${Date.now()}.${ext}`;
+        const {error:eu}=await db.storage.from("comprobantes").upload(path,cbteFile,{upsert:true,contentType:cbteFile.type||undefined});
+        if(eu) throw new Error("No se pudo subir el comprobante: "+eu.message+" (¿creaste el bucket 'comprobantes'?)");
+        cbteUrl=db.storage.from("comprobantes").getPublicUrl(path)?.data?.publicUrl||null;
+      }
       const cuentaBanco=sel?.nombre?.includes("Gemma")?(sel?.nombre?.includes("Flex")?"1103.01":"1103.02"):(sel?.nombre?.includes("Flex")?"1103.04":"1103.03");
       const nomBanco=sel?.nombre||"Bancos";
       const fecha=mov.fecha?.slice(0,10)||new Date().toISOString().slice(0,10);
@@ -1371,9 +1382,13 @@ function Conciliacion({db}){
         await db.from("plan_pagos").update({estado:"pagado"}).eq("id",cid);
       }
       await db.from("movimientos_banco").update({conciliado:true}).eq("id",mov.id);
-      setMovimientos(prev=>prev.map(m=>m.id===mov.id?{...m,conciliado:true}:m));
+      if(cbteUrl){
+        const {error:ecu}=await db.from("movimientos_banco").update({comprobante_url:cbteUrl}).eq("id",mov.id);
+        if(ecu) console.warn("comprobante_url no guardado (falta columna):",ecu.message);
+      }
+      setMovimientos(prev=>prev.map(m=>m.id===mov.id?{...m,conciliado:true,comprobante_url:cbteUrl||m.comprobante_url}:m));
       setModalConciliar(null);
-      alert(`✅ Conciliado. Asiento ${num} + ${txs.length} transacción(es) registradas.`);
+      alert(`✅ Conciliado. Asiento ${num} + ${txs.length} transacción(es)${cbteUrl?" + comprobante adjunto":""}.`);
     }catch(err){
       alert("❌ Error: "+(err.message||err));
     }finally{
@@ -1772,6 +1787,12 @@ function Conciliacion({db}){
                   <button onClick={()=>{const tot=Math.abs(parseFloat(modalConciliar.monto)||0);const s=reparto.reduce((a,l)=>a+(parseFloat(l.monto)||0),0);const dif=parseFloat((tot-s).toFixed(2));setReparto(r=>[...r,{socio_id:"",concepto:"ahorro",monto:(dif>0?dif:0).toFixed(2)}]);}}
                     style={{background:"transparent",border:`1px dashed ${C.border}`,borderRadius:8,color:C.muted,padding:"7px 12px",fontSize:12,cursor:"pointer"}}>+ Agregar línea</button>
                   {(()=>{const tot=Math.abs(parseFloat(modalConciliar.monto)||0);const s=parseFloat(reparto.reduce((a,l)=>a+(parseFloat(l.monto)||0),0).toFixed(2));const dif=parseFloat((tot-s).toFixed(2));const ok=Math.abs(dif)<0.005;return(<div style={{marginLeft:"auto",fontSize:12,color:ok?C.green:C.red,fontWeight:700}}>Suma {fmt(s)} / {fmt(tot)} {ok?"✓":`(falta ${fmt(dif)})`}</div>);})()}
+                </div>
+                <div style={{marginBottom:14,padding:"10px 12px",background:C.card,border:`1px dashed ${C.border}`,borderRadius:8}}>
+                  <div style={{color:C.muted,fontSize:11,marginBottom:6}}>📎 Comprobante del banco (opcional — imagen o PDF)</div>
+                  <input type="file" accept="image/*,application/pdf" onChange={e=>setCbteFile(e.target.files&&e.target.files[0]?e.target.files[0]:null)}
+                    style={{color:C.white,fontSize:12,width:"100%"}}/>
+                  {cbteFile&&<div style={{color:C.green,fontSize:11,marginTop:4}}>✓ {cbteFile.name}</div>}
                 </div>
                 <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
                   <button onClick={()=>setModalConciliar(null)}
