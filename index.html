@@ -1168,6 +1168,8 @@ function Conciliacion({db}){
   const [modalConciliar,setModalConciliar]=useState(null);
   const [tipoConciliar,setTipoConciliar]=useState("ahorro");
   const [socioConciliar,setSocioConciliar]=useState("");
+  const [reparto,setReparto]=useState([]);
+  const [procReparto,setProcReparto]=useState(false);
 
   const CUENTAS_MAP={
     "1103.01":"Pichincha Flexible — Gemma Yánez",
@@ -1199,14 +1201,14 @@ function Conciliacion({db}){
       concepto=`Pago cuota crédito — ${mov.descripcion?.slice(0,50)}`;
       partidas=[
         {cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:monto,haber:0},
-        {cuenta:"1401",nombre_cuenta:"Cartera créditos por vencer",debe:0,haber:capCuota,descripcion:"Capital"},
-        {cuenta:"5101",nombre_cuenta:"Intereses ganados — cartera",debe:0,haber:intCuota,descripcion:"Interés"},
+        {cuenta:"1404",nombre_cuenta:"Cartera de créditos por vencer",debe:0,haber:capCuota,descripcion:"Capital"},
+        {cuenta:"5104",nombre_cuenta:"Intereses de cartera de créditos",debe:0,haber:intCuota,descripcion:"Interés"},
       ];
     } else if(tipo==="mora"&&esCredito){
       concepto=`Cobro mora — ${mov.descripcion?.slice(0,50)}`;
       partidas=[
         {cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:monto,haber:0},
-        {cuenta:"5190",nombre_cuenta:"Mora cobrada",debe:0,haber:monto},
+        {cuenta:"569010",nombre_cuenta:"Intereses por mora",debe:0,haber:monto},
       ];
     } else if(tipo==="interes_banco"&&esCredito){
       concepto=`Interés acreditado banco — ${mov.descripcion?.slice(0,50)}`;
@@ -1244,7 +1246,7 @@ function Conciliacion({db}){
     } else if(tipo==="desembolso"&&!esCredito){
       concepto=`Desembolso crédito — ${mov.descripcion?.slice(0,50)}`;
       partidas=[
-        {cuenta:"1401",nombre_cuenta:"Cartera créditos por vencer",debe:monto,haber:0},
+        {cuenta:"1404",nombre_cuenta:"Cartera de créditos por vencer",debe:monto,haber:0},
         {cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:0,haber:monto},
       ];
     } else {
@@ -1284,6 +1286,7 @@ function Conciliacion({db}){
     setModalConciliar(mov);
     setTipoConciliar(parseFloat(mov.monto)<0?"gasto_suscripcion":"ahorro");
     setSocioConciliar("");
+    setReparto([{socio_id:"",concepto:"ahorro",monto:(Math.abs(parseFloat(mov.monto))||0).toFixed(2)}]);
   };
 
   const confirmarConciliacion=async()=>{
@@ -1292,6 +1295,64 @@ function Conciliacion({db}){
     await generarAsientoContable(modalConciliar,tipoConciliar,socioConciliar);
     setMovimientos(prev=>prev.map(m=>m.id===modalConciliar.id?{...m,conciliado:true}:m));
     setModalConciliar(null);
+  };
+
+  // ── REPARTIDOR: un movimiento del banco → N líneas (socio + concepto + monto) ──
+  const confirmarReparto=async()=>{
+    if(!modalConciliar) return;
+    const mov=modalConciliar;
+    const total=Math.abs(parseFloat(mov.monto)||0);
+    const lineas=reparto.map(l=>({...l,montoN:parseFloat(l.monto)||0}));
+    if(lineas.some(l=>!l.socio_id)){alert("⚠️ Cada línea debe tener un socio.");return;}
+    if(lineas.some(l=>l.montoN<=0)){alert("⚠️ Cada línea debe tener un monto mayor a 0.");return;}
+    const suma=parseFloat(lineas.reduce((a,l)=>a+l.montoN,0).toFixed(2));
+    if(Math.abs(suma-total)>0.005){alert(`⚠️ La suma de las líneas (${fmt(suma)}) no coincide con el movimiento (${fmt(total)}).`);return;}
+    setProcReparto(true);
+    try{
+      const cuentaBanco=sel?.nombre?.includes("Gemma")?(sel?.nombre?.includes("Flex")?"1103.01":"1103.02"):(sel?.nombre?.includes("Flex")?"1103.04":"1103.03");
+      const nomBanco=sel?.nombre||"Bancos";
+      const fecha=mov.fecha?.slice(0,10)||new Date().toISOString().slice(0,10);
+      const yymmdd=fecha.replace(/-/g,"").slice(2);
+      const partidas=[{cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:total,haber:0}];
+      const txs=[];
+      lineas.forEach((l,i)=>{
+        const socio=socios.find(s=>s.id===parseInt(l.socio_id));
+        const nom=socio?.nombre||"Socio";
+        const ced=socio?.cedula||"";
+        const cbte=`CBTE-${yymmdd}-${String(i+1).padStart(2,"0")}`;
+        if(l.concepto==="ahorro"){
+          partidas.push({cuenta:"2101",nombre_cuenta:"Depósitos a la vista — ahorros",debe:0,haber:l.montoN,descripcion:`${cbte} ${nom}`});
+          txs.push({socio_id:l.socio_id,tipo:"deposito",monto:l.montoN,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Depósito ahorro — ${nom} · ${ced}`,voucher:null,usuario:"Conciliación"});
+        } else {
+          const intCuota=socio?.cuota_mensual?parseFloat((socio.cuota_mensual*0.1).toFixed(2)):0;
+          const intA=Math.min(intCuota,l.montoN);
+          const capA=parseFloat((l.montoN-intA).toFixed(2));
+          partidas.push({cuenta:"1404",nombre_cuenta:"Cartera de créditos por vencer",debe:0,haber:capA,descripcion:`${cbte} ${nom} Capital`});
+          if(intA>0) partidas.push({cuenta:"5104",nombre_cuenta:"Intereses de cartera de créditos",debe:0,haber:intA,descripcion:`${cbte} ${nom} Interés`});
+          txs.push({socio_id:l.socio_id,tipo:"pago_cuota",monto:l.montoN,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Pago cuota — ${nom} · ${ced}`,voucher:null,usuario:"Conciliación"});
+        }
+      });
+      const {count}=await db.from("asientos").select("*",{count:"exact",head:true});
+      const num="ASI-"+(((count||0)+2).toString().padStart(3,"0"));
+      const concepto=`Reparto depósito (${lineas.length} línea${lineas.length>1?"s":""}) — ${(mov.descripcion||"").slice(0,40)}`;
+      const {data:a,error:ea}=await db.from("asientos").insert({
+        numero:num,fecha,concepto,tipo:"AUTOMATICO",origen:"CONCILIACION",
+        referencia:`MOV-${mov.id}`,creado_por:"Sistema"
+      }).select().single();
+      if(ea) throw ea;
+      const {error:ed}=await db.from("asiento_detalle").insert(partidas.map(p=>({...p,asiento_id:a.id})));
+      if(ed) throw ed;
+      const {error:et}=await db.from("transacciones").insert(txs);
+      if(et) throw et;
+      await db.from("movimientos_banco").update({conciliado:true}).eq("id",mov.id);
+      setMovimientos(prev=>prev.map(m=>m.id===mov.id?{...m,conciliado:true}:m));
+      setModalConciliar(null);
+      alert(`✅ Conciliado. Asiento ${num} + ${txs.length} transacción(es) registradas.`);
+    }catch(err){
+      alert("❌ Error: "+(err.message||err));
+    }finally{
+      setProcReparto(false);
+    }
   };
 
   const autoConciliar=async()=>{
@@ -1649,61 +1710,85 @@ function Conciliacion({db}){
         </div>
       )}
 
-      {/* MODAL CLASIFICAR MOVIMIENTO */}
+      {/* MODAL CLASIFICAR / REPARTIR MOVIMIENTO */}
       {modalConciliar&&(
         <div style={{position:"fixed",inset:0,background:"rgba(0,0,0,0.75)",zIndex:200,display:"flex",alignItems:"center",justifyContent:"center"}}>
-          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:14,padding:24,width:"90%",maxWidth:480}}>
-            <h3 style={{color:C.white,fontSize:15,fontWeight:800,marginBottom:4}}>¿Qué tipo de movimiento es este?</h3>
-            <div style={{color:C.muted,fontSize:12,marginBottom:16}}>
-              <span style={{color:parseFloat(modalConciliar.monto)>0?C.green:C.red,fontWeight:700}}>
-                {parseFloat(modalConciliar.monto)>0?"+":""}{fmt(Math.abs(parseFloat(modalConciliar.monto)))}
-              </span>
-              {" — "}{modalConciliar.descripcion?.slice(0,60)}
-            </div>
-            <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:16}}>
-              {(parseFloat(modalConciliar.monto)>0?[
-                {id:"ahorro",     label:"💰 Depósito de ahorro de socio",       color:C.green},
-                {id:"cuota",      label:"💳 Pago de cuota de crédito",           color:C.blue},
-                {id:"mora",       label:"⚠️ Cobro de mora",                      color:C.red},
-                {id:"interes_banco",label:"🏦 Interés acreditado banco",         color:C.purple},
-                {id:"transferencia_interna",label:"💱 Transferencia interna entre cuentas CADENA", color:C.muted},
-              ]:[
-                {id:"gasto_suscripcion",label:"💻 Pago suscripción sistema ($60/mes)", color:C.yellow},
-                {id:"gasto_config",     label:"⚙️ Pago configuración sistema",          color:C.yellow},
-                {id:"desembolso",       label:"💸 Desembolso de crédito a socio",       color:C.red},
-                {id:"transferencia_interna",label:"💱 Transferencia interna entre cuentas CADENA", color:C.muted},
-              ]).map(t=>(
-                <button key={t.id} onClick={()=>setTipoConciliar(t.id)}
-                  style={{background:tipoConciliar===t.id?`${t.color}22`:"transparent",
-                  border:`1px solid ${tipoConciliar===t.id?t.color:C.border}`,
-                  borderRadius:8,padding:"10px 16px",color:tipoConciliar===t.id?t.color:C.muted,
-                  fontSize:13,cursor:"pointer",textAlign:"left",fontWeight:tipoConciliar===t.id?"700":"400"}}>
-                  {t.label}
-                </button>
-              ))}
-            </div>
-            {tipoConciliar==="cuota"&&(
-              <div style={{marginBottom:16}}>
-                <div style={{color:C.muted,fontSize:11,marginBottom:4}}>Selecciona el socio:</div>
-                <select value={socioConciliar} onChange={e=>setSocioConciliar(e.target.value)}
-                  style={{width:"100%",background:C.card,border:`1px solid ${C.border}`,borderRadius:8,padding:"8px 12px",color:C.white,fontSize:13}}>
-                  <option value="">— Seleccionar socio —</option>
-                  {socios.filter(s=>s.saldo_credito>0).map(s=>(
-                    <option key={s.id} value={s.id}>{s.nombre}</option>
+          <div style={{background:C.surface,border:`1px solid ${C.border}`,borderRadius:14,padding:24,width:"90%",maxWidth:560,maxHeight:"90vh",overflowY:"auto"}}>
+            {parseFloat(modalConciliar.monto)>0?(
+              <div>
+                <h3 style={{color:C.white,fontSize:15,fontWeight:800,marginBottom:4}}>Repartir depósito</h3>
+                <div style={{color:C.muted,fontSize:12,marginBottom:14}}>
+                  <span style={{color:C.green,fontWeight:700}}>+{fmt(Math.abs(parseFloat(modalConciliar.monto)))}</span>
+                  {" — "}{modalConciliar.descripcion?.slice(0,60)}
+                </div>
+                <div style={{fontSize:11,color:C.muted,marginBottom:10}}>Divide este depósito entre uno o varios socios y conceptos. La suma debe cuadrar con el monto del banco.</div>
+                <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:12}}>
+                  {reparto.map((l,i)=>(
+                    <div key={i} style={{display:"flex",gap:6,alignItems:"center"}}>
+                      <select value={l.socio_id} onChange={e=>setReparto(r=>r.map((x,j)=>j===i?{...x,socio_id:e.target.value}:x))}
+                        style={{flex:2,background:C.card,border:`1px solid ${C.border}`,borderRadius:8,padding:"8px 10px",color:C.white,fontSize:12,minWidth:0}}>
+                        <option value="">— Socio —</option>
+                        {socios.map(s=>(<option key={s.id} value={s.id}>{s.nombre}</option>))}
+                      </select>
+                      <select value={l.concepto} onChange={e=>setReparto(r=>r.map((x,j)=>j===i?{...x,concepto:e.target.value}:x))}
+                        style={{flex:1,background:C.card,border:`1px solid ${C.border}`,borderRadius:8,padding:"8px 10px",color:C.white,fontSize:12,minWidth:0}}>
+                        <option value="ahorro">Ahorro</option>
+                        <option value="cuota">Cuota crédito</option>
+                      </select>
+                      <input type="number" step="0.01" value={l.monto} onChange={e=>setReparto(r=>r.map((x,j)=>j===i?{...x,monto:e.target.value}:x))}
+                        style={{width:92,background:C.card,border:`1px solid ${C.border}`,borderRadius:8,padding:"8px 10px",color:C.white,fontSize:12,textAlign:"right"}}/>
+                      <button onClick={()=>setReparto(r=>r.length>1?r.filter((_,j)=>j!==i):r)}
+                        style={{background:"transparent",border:`1px solid ${C.border}`,borderRadius:8,color:C.red,padding:"7px 9px",fontSize:12,cursor:"pointer"}}>✕</button>
+                    </div>
                   ))}
-                </select>
+                </div>
+                <div style={{display:"flex",gap:8,marginBottom:14,alignItems:"center"}}>
+                  <button onClick={()=>{const tot=Math.abs(parseFloat(modalConciliar.monto)||0);const s=reparto.reduce((a,l)=>a+(parseFloat(l.monto)||0),0);const dif=parseFloat((tot-s).toFixed(2));setReparto(r=>[...r,{socio_id:"",concepto:"ahorro",monto:(dif>0?dif:0).toFixed(2)}]);}}
+                    style={{background:"transparent",border:`1px dashed ${C.border}`,borderRadius:8,color:C.muted,padding:"7px 12px",fontSize:12,cursor:"pointer"}}>+ Agregar línea</button>
+                  {(()=>{const tot=Math.abs(parseFloat(modalConciliar.monto)||0);const s=parseFloat(reparto.reduce((a,l)=>a+(parseFloat(l.monto)||0),0).toFixed(2));const dif=parseFloat((tot-s).toFixed(2));const ok=Math.abs(dif)<0.005;return(<div style={{marginLeft:"auto",fontSize:12,color:ok?C.green:C.red,fontWeight:700}}>Suma {fmt(s)} / {fmt(tot)} {ok?"✓":`(falta ${fmt(dif)})`}</div>);})()}
+                </div>
+                <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
+                  <button onClick={()=>setModalConciliar(null)}
+                    style={{background:C.card,color:C.muted,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 20px",fontSize:13,cursor:"pointer"}}>Cancelar</button>
+                  <button onClick={confirmarReparto} disabled={procReparto}
+                    style={{background:C.gold,color:"#000",border:"none",borderRadius:8,padding:"9px 20px",fontSize:13,fontWeight:800,cursor:procReparto?"not-allowed":"pointer",opacity:procReparto?0.6:1}}>
+                    {procReparto?"Procesando…":"✅ Conciliar y registrar"}
+                  </button>
+                </div>
+              </div>
+            ):(
+              <div>
+                <h3 style={{color:C.white,fontSize:15,fontWeight:800,marginBottom:4}}>¿Qué tipo de movimiento es este?</h3>
+                <div style={{color:C.muted,fontSize:12,marginBottom:16}}>
+                  <span style={{color:C.red,fontWeight:700}}>{fmt(Math.abs(parseFloat(modalConciliar.monto)))}</span>
+                  {" — "}{modalConciliar.descripcion?.slice(0,60)}
+                </div>
+                <div style={{display:"flex",flexDirection:"column",gap:8,marginBottom:16}}>
+                  {[
+                    {id:"gasto_suscripcion",label:"💻 Pago suscripción sistema ($60/mes)", color:C.yellow},
+                    {id:"gasto_config",     label:"⚙️ Pago configuración sistema",          color:C.yellow},
+                    {id:"desembolso",       label:"💸 Desembolso de crédito a socio",       color:C.red},
+                    {id:"transferencia_interna",label:"💱 Transferencia interna entre cuentas CADENA", color:C.muted},
+                  ].map(t=>(
+                    <button key={t.id} onClick={()=>setTipoConciliar(t.id)}
+                      style={{background:tipoConciliar===t.id?`${t.color}22`:"transparent",
+                      border:`1px solid ${tipoConciliar===t.id?t.color:C.border}`,
+                      borderRadius:8,padding:"10px 16px",color:tipoConciliar===t.id?t.color:C.muted,
+                      fontSize:13,cursor:"pointer",textAlign:"left",fontWeight:tipoConciliar===t.id?"700":"400"}}>
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
+                  <button onClick={()=>setModalConciliar(null)}
+                    style={{background:C.card,color:C.muted,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 20px",fontSize:13,cursor:"pointer"}}>Cancelar</button>
+                  <button onClick={confirmarConciliacion}
+                    style={{background:C.gold,color:"#000",border:"none",borderRadius:8,padding:"9px 20px",fontSize:13,fontWeight:800,cursor:"pointer"}}>
+                    ✅ Conciliar y registrar
+                  </button>
+                </div>
               </div>
             )}
-            <div style={{display:"flex",gap:10,justifyContent:"flex-end"}}>
-              <button onClick={()=>setModalConciliar(null)}
-                style={{background:C.card,color:C.muted,border:`1px solid ${C.border}`,borderRadius:8,padding:"9px 20px",fontSize:13,cursor:"pointer"}}>
-                Cancelar
-              </button>
-              <button onClick={confirmarConciliacion}
-                style={{background:C.gold,color:"#000",border:"none",borderRadius:8,padding:"9px 20px",fontSize:13,fontWeight:800,cursor:"pointer"}}>
-                ✅ Conciliar y registrar
-              </button>
-            </div>
           </div>
         </div>
       )}
