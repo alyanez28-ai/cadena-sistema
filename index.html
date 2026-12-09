@@ -1314,24 +1314,46 @@ function Conciliacion({db}){
       const fecha=mov.fecha?.slice(0,10)||new Date().toISOString().slice(0,10);
       const yymmdd=fecha.replace(/-/g,"").slice(2);
       const partidas=[{cuenta:cuentaBanco,nombre_cuenta:nomBanco,debe:total,haber:0}];
-      const txs=[];
-      lineas.forEach((l,i)=>{
+      const txs=[];           // transacciones a insertar (el trigger ajusta saldos)
+      const cuotasPagar=[];   // {id} de plan_pagos a marcar 'pagado'
+      // Para cada línea "cuota", traer la próxima cuota pendiente del plan_pagos (split francés real)
+      for(let i=0;i<lineas.length;i++){
+        const l=lineas[i];
         const socio=socios.find(s=>s.id===parseInt(l.socio_id));
         const nom=socio?.nombre||"Socio";
         const ced=socio?.cedula||"";
         const cbte=`CBTE-${yymmdd}-${String(i+1).padStart(2,"0")}`;
         if(l.concepto==="ahorro"){
           partidas.push({cuenta:"2101",nombre_cuenta:"Depósitos a la vista — ahorros",debe:0,haber:l.montoN,descripcion:`${cbte} ${nom}`});
+          // tipo 'deposito' → trigger: saldo_ahorro += monto
           txs.push({socio_id:l.socio_id,tipo:"deposito",monto:l.montoN,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Depósito ahorro — ${nom} · ${ced}`,voucher:null,usuario:"Conciliación"});
         } else {
-          const intCuota=socio?.cuota_mensual?parseFloat((socio.cuota_mensual*0.1).toFixed(2)):0;
-          const intA=Math.min(intCuota,l.montoN);
-          const capA=parseFloat((l.montoN-intA).toFixed(2));
+          // CUOTA: capital/interés EXACTOS del plan_pagos (distribución francesa de los reportes)
+          const {data:pend}=await db.from("plan_pagos").select("*").eq("socio_id",parseInt(l.socio_id)).neq("estado","pagado").order("num_cuota").limit(1);
+          const cuota=pend&&pend[0];
+          let capA,intA;
+          if(cuota && Math.abs((parseFloat(cuota.monto_cuota)||0)-l.montoN)<=0.50){
+            // El pago corresponde a esta cuota → usar su capital/interés exactos
+            capA=parseFloat((+cuota.capital||0).toFixed(2));
+            intA=parseFloat((l.montoN-capA).toFixed(2));
+            cuotasPagar.push(cuota.id);
+          } else if(cuota && (parseFloat(cuota.monto_cuota)||0)>0){
+            // Pago parcial/distinto → prorratear con la proporción capital/cuota de esa cuota
+            const ratioCap=(+cuota.capital||0)/(parseFloat(cuota.monto_cuota)||1);
+            capA=parseFloat((l.montoN*ratioCap).toFixed(2));
+            intA=parseFloat((l.montoN-capA).toFixed(2));
+          } else {
+            // Sin plan de pagos → aproximación 10% flat (se avisa)
+            intA=Math.min(socio?.cuota_mensual?parseFloat((socio.cuota_mensual*0.1).toFixed(2)):0,l.montoN);
+            capA=parseFloat((l.montoN-intA).toFixed(2));
+          }
           partidas.push({cuenta:"1404",nombre_cuenta:"Cartera de créditos por vencer",debe:0,haber:capA,descripcion:`${cbte} ${nom} Capital`});
           if(intA>0) partidas.push({cuenta:"5104",nombre_cuenta:"Intereses de cartera de créditos",debe:0,haber:intA,descripcion:`${cbte} ${nom} Interés`});
-          txs.push({socio_id:l.socio_id,tipo:"pago_cuota",monto:l.montoN,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Pago cuota — ${nom} · ${ced}`,voucher:null,usuario:"Conciliación"});
+          // tipo 'pago_cuota' → trigger: saldo_credito -= monto. Enviamos monto = CAPITAL
+          // para que la cartera baje solo por capital (igual que 1404 y los reportes).
+          txs.push({socio_id:l.socio_id,tipo:"pago_cuota",monto:capA,fecha,cuenta_id:sel.id,descripcion:`[${cbte}] Pago cuota — ${nom} · ${ced} | Cuota ${fmt(l.montoN)} = cap ${fmt(capA)} + int ${fmt(intA)}`,voucher:null,usuario:"Conciliación"});
         }
-      });
+      }
       const {count}=await db.from("asientos").select("*",{count:"exact",head:true});
       const num="ASI-"+(((count||0)+2).toString().padStart(3,"0"));
       const concepto=`Reparto depósito (${lineas.length} línea${lineas.length>1?"s":""}) — ${(mov.descripcion||"").slice(0,40)}`;
@@ -1344,6 +1366,10 @@ function Conciliacion({db}){
       if(ed) throw ed;
       const {error:et}=await db.from("transacciones").insert(txs);
       if(et) throw et;
+      // Marcar cuotas pagadas en el plan de pagos (reportes)
+      for(const cid of cuotasPagar){
+        await db.from("plan_pagos").update({estado:"pagado"}).eq("id",cid);
+      }
       await db.from("movimientos_banco").update({conciliado:true}).eq("id",mov.id);
       setMovimientos(prev=>prev.map(m=>m.id===mov.id?{...m,conciliado:true}:m));
       setModalConciliar(null);
